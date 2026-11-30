@@ -81,6 +81,32 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); queryClient.clear(); vi.unstubAllGlobals() })
 
+it('counts For me entries in navigation and keeps the favicon yellow across categories and focus', async () => {
+  const user = userEvent.setup()
+  renderInbox('token', (thread) => thread.id === '1' ? pr : { ...pr, reviewRequests: { nodes: [], pageInfo: { hasNextPage: false } } })
+  expect(await screen.findByRole('link', { name: 'Inbox (1)' })).toBeInTheDocument()
+  const favicon = () => document.querySelector<HTMLLinkElement>("link[rel='icon']")!.href
+  expect(favicon()).toContain("fill='%23facc15'")
+  await user.click(screen.getByRole('button', { name: 'Watching' }))
+  expect(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ })).toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Snoozed (0)' }))
+  expect(await screen.findByText('No snoozed threads.')).toBeInTheDocument()
+  act(() => { window.dispatchEvent(new Event('focus')) })
+  expect(screen.getByRole('link', { name: 'Inbox (1)' })).toBeInTheDocument()
+  expect(favicon()).toContain("fill='%23facc15'")
+  await user.click(screen.getByRole('button', { name: 'For me' }))
+  await user.click(await screen.findByRole('button', { name: 'Mark First PR as read' }))
+  expect(await screen.findByRole('link', { name: 'Inbox (0)' })).toBeInTheDocument()
+  await waitFor(() => expect(favicon()).toContain("fill='white'"))
+})
+
+it.each([false, true])('keeps the favicon neutral when only other categories have entries (draft: %s)', async (isDraft) => {
+  renderInbox('token', { ...pr, isDraft, reviewRequests: { nodes: [], pageInfo: { hasNextPage: false } } })
+  expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Inbox (0)' })).toBeInTheDocument()
+  expect(document.querySelector<HTMLLinkElement>("link[rel='icon']")!.href).toContain("fill='white'")
+})
+
 it.each([
   { reason: 'review_requested', tone: 'amber', label: 'Review requested' },
   { reason: 'subscribed', tone: 'gray', label: 'Watching / subscribed' },
@@ -367,6 +393,7 @@ it.each([1, 2])('marks read and snoozes PR #%s, retaining nearby selection acros
   await user.click(await screen.findByRole('button', { name: new RegExp(`octo/repo.*${number === 1 ? 'First' : 'Second'} PR`) }))
   await user.click(await screen.findByRole('button', { name: 'Mark read and Snooze' }))
   await screen.findByText('Snoozed (1)')
+  expect(screen.getByRole('link', { name: 'Inbox (1)' })).toBeInTheDocument()
   const title = number === 1 ? 'First PR' : 'Second PR'
   const remaining = number === 1 ? 'Second PR' : 'First PR'
   expect(markThreadRead).toHaveBeenCalledWith('token', String(number))

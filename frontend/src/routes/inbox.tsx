@@ -4,22 +4,16 @@ import { useNavigate } from '@tanstack/react-router'
 import { inboxRoute } from '../router'
 import { useAppContext } from '../lib/app-context'
 import { useInboxSnoozes } from '../lib/use-inbox-snoozes'
+import { activeInboxThreads, inboxTabFor } from '../lib/inbox'
 import { GitHubTokenControls } from '../components/github-token-controls'
 import { ApprovalBadge, EMPTY_REVIEW_DRAFT, PullRequestPreview, PullRequestStateBadge } from '../components/pull-request-preview'
-import { buildThreadPreview, fetchNotifications, fetchPullRequestDetails, fetchViewer, isViewerRequested, latestReviewAuthors, markThreadRead, parsePullRequestApiUrl, resolveNotificationWebUrl, sortNotificationThreadsOldestFirst } from '../lib/github'
+import { buildThreadPreview, fetchNotifications, fetchPullRequestDetails, fetchViewer, latestReviewAuthors, markThreadRead, parsePullRequestApiUrl, resolveNotificationWebUrl, sortNotificationThreadsOldestFirst } from '../lib/github'
 import { formatDateTime, formatRelativeTime, formatStaleness } from '../lib/format'
 import { clearPreviewCaches, deleteInboxSnooze, loadInboxSnapshot, loadPreviewSnapshot, saveInboxSnapshot, savePreviewSnapshot } from '../lib/storage'
 import type { InboxShow, InboxSnapshot, InboxSnooze, InboxTab, NotificationThread, PullRequestData, ReviewDraft, ThreadPreview } from '../lib/types'
 
 const PREVIEW_CACHE_TTL_MS = 60_000
 const TAB_LABELS: Record<InboxTab, string> = { 'for-me': 'For me', watching: 'Watching', drafts: 'Drafts', snoozed: 'Snoozed' }
-
-function activeTabFor(pr?: PullRequestData, viewerLogin?: string): Exclude<InboxTab, 'snoozed'> {
-  const isOpen = pr && !pr.merged && pr.state.toUpperCase() === 'OPEN'
-  const isAuthor = viewerLogin && pr?.author?.login?.toLowerCase() === viewerLogin.toLowerCase()
-  if (isAuthor || (isOpen && isViewerRequested(pr, viewerLogin))) return 'for-me'
-  return isOpen && pr.isDraft ? 'drafts' : 'watching'
-}
 
 type MarkReadRequest = { thread: NotificationThread; token: string; show: InboxShow; viewerId?: string; restored?: InboxSnooze }
 
@@ -75,22 +69,6 @@ function formatSubjectType(value: string) {
   return formatBadgeText(value)
 }
 
-function updateFavicon(hasUnseenChanges: boolean, syncing: boolean) {
-  const backgroundFill = hasUnseenChanges ? '%23facc15' : 'white'
-  const backgroundStroke = hasUnseenChanges ? '%23a16207' : '%23111827'
-  const badge = syncing
-    ? "%3Ccircle cx='47' cy='17' r='8' fill='%233b82f6' stroke='white' stroke-width='3'/%3E"
-    : ''
-  const href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='22' fill='${backgroundFill}' stroke='${backgroundStroke}' stroke-width='4'/%3E%3Cpath d='M32 16c-6.6 0-12 5.4-12 12v7.2c0 2.2-.8 4.4-2.3 6l-2.9 3.2c-.7.8-.1 2 1 2h32.4c1.1 0 1.7-1.2 1-2l-2.9-3.2c-1.5-1.6-2.3-3.8-2.3-6V28c0-6.6-5.4-12-12-12Z' fill='%23111827'/%3E%3Cpath d='M27 49a5 5 0 0 0 10 0' fill='none' stroke='%23111827' stroke-width='3.5' stroke-linecap='round'/%3E${badge}%3C/svg%3E`
-  let link = document.querySelector("link[rel='icon']") as HTMLLinkElement | null
-  if (!link) {
-    link = document.createElement('link')
-    link.rel = 'icon'
-    document.head.appendChild(link)
-  }
-  link.href = href
-}
-
 async function loadThreadPreview(token: string, thread: NotificationThread): Promise<ThreadPreview> {
   const cached = await loadPreviewSnapshot(thread.id)
   const cachedMatches = cached && cached.preview.thread.updatedAt === thread.updatedAt && (cached.preview.thread.lastReadAt ?? null) === (thread.lastReadAt ?? null)
@@ -137,10 +115,7 @@ export function InboxPage() {
   const navigate = useNavigate({ from: inboxRoute.fullPath })
   const queryClient = useQueryClient()
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({})
-  const lastSeenSignatureRef = useRef('')
-  const hiddenBaselineSignatureRef = useRef<string | null>(null)
   const [stalenessNow, setStalenessNow] = useState(() => Date.now())
-  const [hasUnseenChanges, setHasUnseenChanges] = useState(false)
   const [reviewDrafts, setReviewDrafts] = useState<Readonly<Record<string, ReviewDraft>>>({})
 
   useEffect(() => { setReviewDrafts({}) }, [token])
@@ -180,38 +155,35 @@ export function InboxPage() {
     navigate({ search: (prev) => 'tab' in prev && prev.tab === tab ? { ...prev, selected: next?.id ?? '' } : prev, replace: true, resetScroll: false })
   })
   const isInitializingSnoozes = Boolean(token && ((!viewerQuery.isSuccess && !viewerQuery.isError) || snoozes.isLoading))
-  const loadedThreads = useMemo(() => {
-    const merged = new Map((notificationsQuery.data?.threads ?? []).map((thread) => [thread.id, thread]))
-    // Own comments and reviews can wake a PR while GitHub keeps its notification read.
-    for (const record of snoozes.restored) {
-      const thread = merged.get(record.thread.id) ?? record.thread
-      const updatedAt = new Date(thread.updatedAt) > new Date(record.restoredAt) ? thread.updatedAt : record.restoredAt
-      merged.set(thread.id, { ...thread, unread: true, lastReadAt: record.snoozedAt, updatedAt })
-    }
-    return sortNotificationThreadsOldestFirst([...merged.values()])
-  }, [notificationsQuery.data?.threads, snoozes.restored])
-  const activeThreads = useMemo(() => {
-    const hiddenIds = new Set(snoozes.snoozes.map((snooze) => snooze.thread.id))
-    return isInitializingSnoozes ? [] : loadedThreads.filter((thread) => !hiddenIds.has(thread.id))
-  }, [isInitializingSnoozes, loadedThreads, snoozes.snoozes])
+  const activeThreads = useMemo(() => isInitializingSnoozes ? [] : activeInboxThreads(
+    notificationsQuery.data?.threads ?? [], [...snoozes.snoozes, ...snoozes.restored],
+  ), [isInitializingSnoozes, notificationsQuery.data?.threads, snoozes.restored, snoozes.snoozes])
   const snoozedThreads = useMemo(() => sortNotificationThreadsOldestFirst(snoozes.snoozes.map(({ thread, snoozedAt, pullRequest }) => ({
     ...thread, unread: false, lastReadAt: snoozedAt, webUrl: pullRequest.url,
   }))), [snoozes.snoozes])
-  const inboxSignature = useMemo(() => activeThreads.map((thread) => `${thread.id}:${thread.updatedAt}:${thread.unread ? 'u' : 'r'}`).join('|'), [activeThreads])
-  const candidates = isSnoozedTab ? snoozedThreads : activeThreads
-  const pagePreviewQueries = useQueries({
-    queries: candidates.map((thread) => ({
-      queryKey: isSnoozedTab ? ['preview', token, thread.id, 'snoozed', thread.lastReadAt] : ['preview', token, thread.id],
+  const activePreviewQueries = useQueries({
+    queries: activeThreads.map((thread) => ({
+      queryKey: ['preview', token, thread.id],
       enabled: Boolean(token),
       queryFn: () => loadThreadPreview(token, thread),
       staleTime: PREVIEW_CACHE_TTL_MS,
     })),
   })
+  const snoozedPreviewQueries = useQueries({
+    queries: (isSnoozedTab ? snoozedThreads : []).map((thread) => ({
+      queryKey: ['preview', token, thread.id, 'snoozed', thread.lastReadAt],
+      enabled: Boolean(token),
+      queryFn: () => loadThreadPreview(token, thread),
+      staleTime: PREVIEW_CACHE_TTL_MS,
+    })),
+  })
+  const candidates = isSnoozedTab ? snoozedThreads : activeThreads
+  const pagePreviewQueries = isSnoozedTab ? snoozedPreviewQueries : activePreviewQueries
   const previewByThreadId = new Map(candidates.map((thread, index) => [thread.id, pagePreviewQueries[index]]))
   const threads = isSnoozedTab ? candidates : candidates.filter((thread, index) => {
     if (thread.subjectType !== 'PullRequest') return tab === 'watching'
     const preview = pagePreviewQueries[index]
-    return !preview.isPending && activeTabFor(preview.data?.pullRequest, viewerQuery.data?.login) === tab
+    return !preview.isPending && inboxTabFor(thread, preview.data?.pullRequest, viewerQuery.data?.login) === tab
   })
   const isLoadingThreads = isInitializingSnoozes || (!isSnoozedTab && (notificationsQuery.isLoading || candidates.some((thread, index) => thread.subjectType === 'PullRequest' && pagePreviewQueries[index].isPending)))
   const selectedThread = threads.find((thread) => thread.id === selected) ?? threads[0]
@@ -247,6 +219,7 @@ export function InboxPage() {
   })
 
   const refreshMutation = useMutation({
+    mutationKey: ['refresh-inbox', token],
     mutationFn: async () => {
       await clearPreviewCaches()
       await Promise.all([notificationsQuery.refetch(), queryClient.invalidateQueries({ queryKey: ['preview', token] })])
@@ -351,13 +324,7 @@ export function InboxPage() {
 
   useEffect(() => {
     const onVisibilityOrFocus = () => {
-      if (document.hidden) {
-        hiddenBaselineSignatureRef.current = inboxSignature
-        return
-      }
-      hiddenBaselineSignatureRef.current = null
-      lastSeenSignatureRef.current = inboxSignature
-      setHasUnseenChanges(false)
+      if (document.hidden) return
       if (selectedThread) {
         window.setTimeout(() => rowRefs.current[selectedThread.id]?.focus(), 0)
       }
@@ -372,7 +339,7 @@ export function InboxPage() {
       window.removeEventListener('focus', onVisibilityOrFocus)
       document.removeEventListener('visibilitychange', onVisibilityOrFocus)
     }
-  }, [inboxSignature, selectedThread?.id, notificationsQuery.data?.savedAt, preferences.autoRefreshSeconds, notificationsQuery.isFetching, refreshMutation.isPending, snoozes.isSnoozing, token])
+  }, [selectedThread?.id, notificationsQuery.data?.savedAt, preferences.autoRefreshSeconds, notificationsQuery.isFetching, refreshMutation.isPending, snoozes.isSnoozing, token])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -411,25 +378,7 @@ export function InboxPage() {
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [markReadMutation, pendingReadIds, navigate, notificationsQuery.isFetching, previewQuery?.data, refreshMutation, selectedThread, snoozes.isSnoozing, threads])
 
-  useEffect(() => {
-    if (!notificationsQuery.dataUpdatedAt || !inboxSignature) return
-    if (document.hidden) {
-      const baseline = hiddenBaselineSignatureRef.current ?? lastSeenSignatureRef.current
-      if (baseline && baseline !== inboxSignature) {
-        setHasUnseenChanges(true)
-      }
-      return
-    }
-    hiddenBaselineSignatureRef.current = null
-    lastSeenSignatureRef.current = inboxSignature
-    setHasUnseenChanges(false)
-  }, [inboxSignature, notificationsQuery.dataUpdatedAt])
-
   const staleness = formatStaleness(notificationsQuery.data?.savedAt, preferences.autoRefreshSeconds)
-
-  useEffect(() => {
-    updateFavicon(Boolean(token) && hasUnseenChanges, refreshMutation.isPending || notificationsQuery.isFetching)
-  }, [token, hasUnseenChanges, refreshMutation.isPending, notificationsQuery.isFetching])
 
   if (!token) return <TokenSetupCard />
 
