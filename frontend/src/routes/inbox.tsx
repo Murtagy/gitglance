@@ -488,14 +488,6 @@ export function InboxPage() {
         </div>
       ))}
 
-      {selectedThreads.length ? <div className="card controls inbox-actions" role="group" aria-label="Inbox actions" style={{ padding: 16 }}>
-        <span className="small">{selectedThreads.length} selected</span>
-        <span className="muted small">Shift-click to select a range.</span>
-        {unreadSelection.length || selectionMarkingRead ? <button type="button" className="btn warn" onClick={() => markRead(unreadSelection)} disabled={!unreadSelection.length || snoozes.isSnoozing || notificationsQuery.isFetching}>{selectionMarkingRead && !unreadSelection.length ? 'Marking…' : 'Mark read'}</button> : null}
-        {!isSnoozedTab && snoozeSelection.length ? <button type="button" className="btn secondary" onClick={() => snoozes.snooze(snoozeSelection)} disabled={!snoozes.canSnooze || snoozeSelection.length !== selectedThreads.length || pendingReadIds.length > 0 || notificationsQuery.isFetching}>{snoozes.isSnoozing ? 'Snoozing…' : 'Mark read and Snooze'}</button> : null}
-        {selectedUrls.length === 1 ? <a className="btn" href={selectedUrls[0]} target="_blank" rel="noreferrer">Open in GitHub</a> : selectedUrls.length > 1 ? <button type="button" className="btn" onClick={openSelection} title="Open selected threads in new tabs. Your browser may require pop-up permission.">Open in GitHub</button> : null}
-      </div> : null}
-
       <div className="grid-main">
         <div className="inbox-list">
           {isLoadingThreads && !threads.length ? <div className="card empty loading">Loading inbox…</div> : null}
@@ -544,22 +536,32 @@ export function InboxPage() {
           ) : null}
         </div>
 
-        <div className="card preview-pane">
-          {!selectedThread ? <div className="empty">Select thread to preview.</div> : null}
-          {selectedThread ? (
-            <PreviewSection
-              key={selectedThread.id}
-              thread={selectedThread}
-              reviewDraft={reviewDrafts[selectedThread.id] ?? EMPTY_REVIEW_DRAFT}
-              onReviewDraftChange={(draft: ReviewDraft): void => setReviewDrafts((current) => ({ ...current, [selectedThread.id]: draft }))}
-              preview={previewQuery?.data}
-              viewerLogin={viewerQuery.data?.login}
-              isLoading={Boolean(previewQuery?.isLoading)}
-              error={previewQuery?.error instanceof Error ? previewQuery.error.message : ''}
-              onRestore={selectedSnooze ? () => snoozes.restore(selectedSnooze) : undefined}
-              restoring={snoozes.isRestoring}
-            />
-          ) : null}
+        <div className="inbox-preview-column">
+          {selectedThreads.length ? <div className="card controls inbox-actions" role="group" aria-label="Inbox actions" style={{ padding: 16 }}>
+            <span className="small">{selectedThreads.length} selected</span>
+            <span className="muted small">Shift-click to select a range.</span>
+            {unreadSelection.length || selectionMarkingRead ? <button type="button" className="btn warn" onClick={() => markRead(unreadSelection)} disabled={!unreadSelection.length || snoozes.isSnoozing || notificationsQuery.isFetching}>{selectionMarkingRead && !unreadSelection.length ? 'Marking…' : 'Mark read'}</button> : null}
+            {!isSnoozedTab && snoozeSelection.length ? <button type="button" className="btn secondary" onClick={() => snoozes.snooze(snoozeSelection)} disabled={!snoozes.canSnooze || snoozeSelection.length !== selectedThreads.length || pendingReadIds.length > 0 || notificationsQuery.isFetching}>{snoozes.isSnoozing ? 'Snoozing…' : 'Mark read and Snooze'}</button> : null}
+            {selectedUrls.length === 1 ? <a className="btn" href={selectedUrls[0]} target="_blank" rel="noreferrer">Open in GitHub</a> : selectedUrls.length > 1 ? <button type="button" className="btn" onClick={openSelection} title="Open selected threads in new tabs. Your browser may require pop-up permission.">Open in GitHub</button> : null}
+          </div> : null}
+
+          <div className="card preview-pane">
+            {!selectedThread ? <div className="empty">Select thread to preview.</div> : null}
+            {selectedThread ? (
+              <PreviewSection
+                key={selectedThread.id}
+                thread={selectedThread}
+                reviewDraft={reviewDrafts[selectedThread.id] ?? EMPTY_REVIEW_DRAFT}
+                onReviewDraftChange={(draft: ReviewDraft): void => setReviewDrafts((current) => ({ ...current, [selectedThread.id]: draft }))}
+                preview={previewQuery?.data}
+                viewerLogin={viewerQuery.data?.login}
+                isLoading={Boolean(previewQuery?.isLoading)}
+                error={previewQuery?.error instanceof Error ? previewQuery.error.message : ''}
+                onRestore={selectedSnooze ? () => snoozes.restore(selectedSnooze) : undefined}
+                restoring={snoozes.isRestoring}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
     </div>

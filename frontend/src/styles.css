@@ -82,7 +82,9 @@ button:disabled { cursor: not-allowed; opacity: .6; }
 .grid-main { display: flex; gap: var(--pane-gap); align-items: flex-start; overflow: visible; }
 .inbox-list { width: var(--inbox-list-width); min-width: var(--inbox-list-width); display: flex; flex-direction: column; gap: 12px; }
 .preview-pane { min-width: var(--preview-min-width); flex: 1; padding: 24px; position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; align-self: flex-start; }
-.inbox-actions { margin-left: calc(var(--inbox-list-width) + var(--pane-gap)); min-width: var(--preview-min-width); }
+.inbox-preview-column { display: flex; flex-direction: column; gap: var(--pane-gap); flex: 1; min-width: var(--preview-min-width); position: sticky; top: 12px; max-height: calc(100vh - 24px); }
+.inbox-preview-column > .preview-pane { min-width: 0; min-height: 0; position: static; align-self: stretch; }
+.inbox-actions { flex-shrink: 0; }
 .inbox-row { position: relative; }
 .inbox-item { width: 100%; padding: 20px; outline: none; border-left: 4px solid var(--reason-accent, #d1d5db); }
 .inbox-item.reason-amber { --reason-accent: #d97706; background: #fffbeb; }
@@ -140,5 +142,5 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
   .container { padding: 16px; }
   .grid-main { flex-direction: column; }
   .inbox-list, .preview-pane { width: 100%; min-width: 0; position: static; }
-  .inbox-actions { margin-left: 0; min-width: 0; }
+  .inbox-preview-column { width: 100%; min-width: 0; position: static; max-height: none; }
 }

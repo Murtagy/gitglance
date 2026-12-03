@@ -696,7 +696,9 @@ it('selects inclusive ranges in both directions from the original anchor and cle
   await user.click(row('First'))
   expect(screen.getByText('1 selected')).toBeInTheDocument()
   expect(row('Second')).not.toHaveClass('selected')
-  expect(screen.getByRole('group', { name: 'Inbox actions' }).closest('.preview-pane')).toBeNull()
+  const actions = screen.getByRole('group', { name: 'Inbox actions' })
+  expect(actions.closest('.preview-pane')).toBeNull()
+  expect(actions.closest('.grid-main')).toContainElement(row('First'))
 })
 
 it('resets range selection across category changes and keyboard navigation', async () => {
