@@ -488,7 +488,7 @@ export function InboxPage() {
         </div>
       ))}
 
-      {selectedThreads.length ? <div className="card controls" role="group" aria-label="Inbox actions" style={{ padding: 16 }}>
+      {selectedThreads.length ? <div className="card controls inbox-actions" role="group" aria-label="Inbox actions" style={{ padding: 16 }}>
         <span className="small">{selectedThreads.length} selected</span>
         <span className="muted small">Shift-click to select a range.</span>
         {unreadSelection.length || selectionMarkingRead ? <button type="button" className="btn warn" onClick={() => markRead(unreadSelection)} disabled={!unreadSelection.length || snoozes.isSnoozing || notificationsQuery.isFetching}>{selectionMarkingRead && !unreadSelection.length ? 'Marking…' : 'Mark read'}</button> : null}
