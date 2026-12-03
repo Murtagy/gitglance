@@ -58,20 +58,6 @@ button:disabled { cursor: not-allowed; opacity: .6; }
 .btn.success { background: #166534; }
 .btn.warn { background: #2563eb; }
 .btn.ghost { background: #f9fafb; color: #111827; border-color: #e5e7eb; }
-.btn.mark-read-btn {
-  position: absolute;
-  top: 20px;
-  right: 20px;
-  background: #ffffff;
-  color: #111827;
-  border-color: #d1d5db;
-  border-radius: 10px;
-  min-width: 40px;
-  padding: 8px 10px;
-}
-.btn.mark-read-btn:hover {
-  background: #f9fafb;
-}
 .badge {
   display: inline-flex;
   align-items: center;
@@ -94,7 +80,7 @@ button:disabled { cursor: not-allowed; opacity: .6; }
 .inbox-list { width: 28rem; min-width: 28rem; display: flex; flex-direction: column; gap: 12px; }
 .preview-pane { min-width: 34rem; flex: 1; padding: 24px; position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; align-self: flex-start; }
 .inbox-row { position: relative; }
-.inbox-item { width: 100%; padding: 20px 72px 20px 20px; outline: none; border-left: 4px solid var(--reason-accent, #d1d5db); }
+.inbox-item { width: 100%; padding: 20px; outline: none; border-left: 4px solid var(--reason-accent, #d1d5db); }
 .inbox-item.reason-amber { --reason-accent: #d97706; background: #fffbeb; }
 .inbox-item.reason-gray, .inbox-item.review-state-gray, .inbox-item.pr-draft { --reason-accent: #9ca3af; background: #f9fafb; }
 .inbox-item.pr-draft, .inbox-item.review-state-gray { border-style: dashed; }

@@ -1,8 +1,11 @@
 import { useEffect } from 'react'
 import { Link, Outlet, createRootRoute, createRoute, createRouter, createHashHistory, useRouterState } from '@tanstack/react-router'
-import { QueryClient, useIsFetching, useIsMutating } from '@tanstack/react-query'
+import { QueryClient, useIsFetching, useIsMutating, useQuery } from '@tanstack/react-query'
 import { useAppContext } from './lib/app-context'
 import { useNavigationCount } from './lib/use-navigation-count'
+import { useReviewRequests } from './lib/use-review-requests'
+import { loadReviewSnoozes } from './lib/storage'
+import { fetchViewer } from './lib/github'
 import type { InboxShow, InboxTab } from './lib/types'
 import { InboxPage } from './routes/inbox'
 import { SettingsPage } from './routes/settings'
@@ -25,8 +28,22 @@ function updateFavicon(hasForMeEntries: boolean, syncing: boolean) {
 }
 
 function RootLayout() {
-  const { token } = useAppContext()
+  const { token, preferences } = useAppContext()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
+  useReviewRequests(token, preferences.autoRefreshSeconds)
+  const viewerQuery = useQuery({
+    queryKey: ['viewer', token],
+    enabled: Boolean(token),
+    staleTime: 10 * 60_000,
+    queryFn: () => fetchViewer(token),
+  })
+  useQuery({
+    queryKey: ['review-snoozes', viewerQuery.data?.id],
+    enabled: Boolean(token && viewerQuery.data) && pathname !== '/reviews',
+    queryFn: () => loadReviewSnoozes(viewerQuery.data!.id),
+    refetchInterval: Math.max(preferences.autoRefreshSeconds, 120) * 1000,
+    refetchOnWindowFocus: 'always',
+  })
   const inboxCount = useNavigationCount('inbox')
   const reviewsCount = useNavigationCount('reviews')
   const fetchingInbox = useIsFetching({ queryKey: ['notifications', token] })

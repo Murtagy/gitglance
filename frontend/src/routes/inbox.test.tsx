@@ -3,14 +3,14 @@ import { RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AppProvider } from '../lib/app-context'
-import { buildThreadPreview, fetchInboxSnoozeActivity, fetchNotifications, fetchPullRequestDetails, fetchViewer, markThreadRead, submitPullRequestReview } from '../lib/github'
+import { buildThreadPreview, fetchInboxSnoozeActivity, fetchNotifications, fetchPullRequestDetails, fetchReviewRequests, fetchViewer, markThreadRead, submitPullRequestReview } from '../lib/github'
 import { deleteInboxSnooze, loadInboxSnoozes, saveInboxSnooze, wakeInboxSnooze } from '../lib/storage'
 import type { InboxSnapshot, InboxSnooze, NotificationThread, PullRequestData } from '../lib/types'
 import { buildRouter } from '../router'
 
 vi.mock('../lib/github', async (importOriginal) => ({
   ...await importOriginal<typeof import('../lib/github')>(),
-  fetchNotifications: vi.fn(), fetchViewer: vi.fn(), fetchPullRequestDetails: vi.fn(), fetchInboxSnoozeActivity: vi.fn(),
+  fetchNotifications: vi.fn(), fetchViewer: vi.fn(), fetchPullRequestDetails: vi.fn(), fetchInboxSnoozeActivity: vi.fn(), fetchReviewRequests: vi.fn(),
   markThreadRead: vi.fn(), submitPullRequestReview: vi.fn(),
 }))
 vi.mock('../lib/storage', async (importOriginal) => ({
@@ -21,6 +21,7 @@ vi.mock('../lib/storage', async (importOriginal) => ({
   loadPreviewSnapshot: vi.fn().mockResolvedValue(undefined),
   clearPreviewCaches: vi.fn().mockResolvedValue(undefined),
   loadInboxSnoozes: vi.fn(), saveInboxSnooze: vi.fn(), deleteInboxSnooze: vi.fn(), wakeInboxSnooze: vi.fn(),
+  loadReviewSnoozes: vi.fn().mockResolvedValue([]),
 }))
 
 const threads: NotificationThread[] = ['First', 'Second'].map((name: string, index: number) => ({
@@ -50,7 +51,7 @@ function renderInbox(token: string = 'token', pullRequest: PullRequestData | ((t
   queryClient.setQueryData(['viewer', 'token'], { id: 'viewer', login: 'viewer' })
   for (const thread of inboxThreads) {
     const details = typeof pullRequest === 'function' ? pullRequest(thread) : pullRequest
-    queryClient.setQueryData(['preview', 'token', thread.id], buildThreadPreview(thread, { ...details, id: `pr${thread.id}`, number: Number(thread.id) }))
+    queryClient.setQueryData(['preview', 'token', thread.id], buildThreadPreview(thread, thread.subjectType === 'PullRequest' ? { ...details, id: `pr${thread.id}`, number: Number(thread.id) } : undefined))
   }
   render(<QueryClientProvider client={queryClient}><AppProvider><RouterProvider router={buildRouter(queryClient)} /></AppProvider></QueryClientProvider>)
 }
@@ -74,6 +75,7 @@ beforeEach(() => {
   })
   vi.mocked(fetchInboxSnoozeActivity).mockResolvedValue(false)
   vi.mocked(fetchViewer).mockResolvedValue({ id: 'viewer', login: 'viewer' })
+  vi.mocked(fetchReviewRequests).mockResolvedValue({ pullRequests: [], totalCount: 0, nextCursor: null })
   vi.mocked(fetchNotifications).mockResolvedValue({ threads, pagesLoaded: 1, nextPage: 2 })
   vi.mocked(fetchPullRequestDetails).mockResolvedValue(pr)
   vi.mocked(markThreadRead).mockResolvedValue(undefined)
@@ -95,7 +97,7 @@ it('counts For me entries in navigation and keeps the favicon yellow across cate
   expect(screen.getByRole('link', { name: 'Inbox (1)' })).toBeInTheDocument()
   expect(favicon()).toContain("fill='%23facc15'")
   await user.click(screen.getByRole('button', { name: 'For me' }))
-  await user.click(await screen.findByRole('button', { name: 'Mark First PR as read' }))
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }))
   expect(await screen.findByRole('link', { name: 'Inbox (0)' })).toBeInTheDocument()
   await waitFor(() => expect(favicon()).toContain("fill='white'"))
 })
@@ -323,12 +325,11 @@ it('queues mark-read clicks and keyboard actions while another request is pendin
   let finishFirst!: () => void
   vi.mocked(markThreadRead).mockReturnValueOnce(new Promise<void>((resolve) => { finishFirst = resolve }))
   renderInbox()
-  await user.click(await screen.findByRole('button', { name: 'Mark First PR as read' }))
-  const nextButton = await screen.findByRole('button', { name: 'Mark Second PR as read' })
-  expect(nextButton).toBeEnabled()
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }))
+  expect(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ })).toHaveClass('selected')
   expect(screen.getByRole('button', { name: 'Mark read' })).toBeEnabled()
   await user.keyboard('m')
-  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark Second PR as read' })).not.toBeInTheDocument())
+  await waitFor(() => expect(screen.queryByRole('button', { name: /octo\/repo.*Second PR/ })).not.toBeInTheDocument())
   expect(markThreadRead).toHaveBeenCalledTimes(1)
   expect(markThreadRead).toHaveBeenLastCalledWith('token', '1')
   await act(async () => { finishFirst() })
@@ -346,8 +347,8 @@ it.each(['first', 'second'])('restores only the %s failed notification, preservi
     .mockReturnValueOnce(new Promise<void>((resolve, reject) => { finishFirst = resolve; failFirst = reject }))
     .mockReturnValueOnce(new Promise<void>((resolve, reject) => { finishSecond = resolve; failSecond = reject }))
   renderInbox()
-  await user.click(await screen.findByRole('button', { name: 'Mark First PR as read' }))
-  await user.click(await screen.findByRole('button', { name: 'Mark Second PR as read' }))
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }))
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }))
   await act(async () => {
     if (failure === 'first') failFirst(new Error('First request failed'))
     else finishFirst()
@@ -355,8 +356,8 @@ it.each(['first', 'second'])('restores only the %s failed notification, preservi
   await waitFor(() => expect(markThreadRead).toHaveBeenLastCalledWith('token', '2'))
   if (failure === 'first') {
     expect(await screen.findByRole('alert')).toHaveTextContent('First request failed')
-    expect(screen.getByRole('button', { name: 'Mark First PR as read' })).toBeEnabled()
-    expect(screen.queryByRole('button', { name: 'Mark Second PR as read' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark read' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: /octo\/repo.*Second PR/ })).not.toBeInTheDocument()
   }
   await act(async () => {
     if (failure === 'second') failSecond(new Error('Second request failed'))
@@ -365,8 +366,8 @@ it.each(['first', 'second'])('restores only the %s failed notification, preservi
   const title = failure === 'first' ? 'First PR' : 'Second PR'
   const otherTitle = failure === 'first' ? 'Second PR' : 'First PR'
   expect(await screen.findByRole('alert')).toHaveTextContent(title)
-  expect(screen.getByRole('button', { name: `Mark ${title} as read` })).toBeEnabled()
-  expect(screen.queryByRole('button', { name: `Mark ${otherTitle} as read` })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Mark read' })).toBeEnabled()
+  expect(screen.queryByRole('button', { name: new RegExp(`octo/repo.*${otherTitle}`) })).not.toBeInTheDocument()
   expect(screen.getByText('1 loaded')).toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'Retry' }))
   await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
@@ -374,11 +375,38 @@ it.each(['first', 'second'])('restores only the %s failed notification, preservi
   expect(screen.getByText('0 loaded')).toBeInTheDocument()
 })
 
+it('serializes queued ranges and restores only failed threads across batches', async () => {
+  const user = userEvent.setup()
+  let failFirst!: (error: Error) => void
+  vi.mocked(markThreadRead).mockReturnValueOnce(new Promise<void>((_resolve, reject) => { failFirst = reject }))
+  const inboxThreads = ['First', 'Second', 'Third', 'Fourth'].map((name, index) => ({
+    ...threads[0], id: String(index + 1), subjectTitle: `${name} PR`,
+  }))
+  renderInbox('token', pr, inboxThreads)
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
+  await user.keyboard('{Shift>}')
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*Fourth PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1']])
+  await act(async () => { failFirst(new Error('First request failed')) })
+  expect(await screen.findByRole('alert')).toHaveTextContent('First request failed')
+  await waitFor(() => expect(vi.mocked(markThreadRead).mock.calls).toEqual(inboxThreads.map((thread) => ['token', thread.id])))
+  expect(screen.getByText('1 loaded')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /octo\/repo.*First PR/ })).toHaveClass('selected')
+  await user.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
+  expect(markThreadRead).toHaveBeenLastCalledWith('token', '1')
+})
+
 it('restores failed mark-read, explains failure, and retries original thread', async () => {
   const user = userEvent.setup()
   vi.mocked(markThreadRead).mockRejectedValueOnce(new Error('Network unavailable'))
   renderInbox()
-  await user.click(await screen.findByRole('button', { name: 'Mark First PR as read' }))
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('Network unavailable')
   expect(screen.getByText('2 loaded')).toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'Retry' }))
@@ -474,7 +502,8 @@ it('surfaces eligible activity even while GitHub keeps the notification read, pe
   queryClient.clear()
   renderInbox('token', pr, [threads[1]])
   expect(await screen.findByRole('button', { name: /octo\/repo.*First PR/ })).toBeInTheDocument()
-  await user.click(screen.getByRole('button', { name: 'Mark First PR as read' }))
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*First PR/ }))
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
   await waitFor(() => expect(screen.queryByRole('button', { name: /octo\/repo.*First PR/ })).not.toBeInTheDocument())
   expect(savedSnoozes.size).toBe(0)
 })
@@ -641,7 +670,198 @@ it('clears all snoozes from the tab without changing GitHub read status', async 
   expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
   await user.selectOptions(screen.getByRole('combobox'), 'all')
   expect(await screen.findByRole('button', { name: /octo\/repo.*First PR/ })).toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: 'Mark First PR as read' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Mark read' })).not.toBeInTheDocument()
+})
+
+it('selects inclusive ranges in both directions from the original anchor and clears on plain click', async () => {
+  const user = userEvent.setup()
+  const extra = ['Third', 'Fourth'].map((name, index) => ({ ...threads[0], id: String(index + 3), subjectTitle: `${name} PR` }))
+  renderInbox('token', pr, [...threads, ...extra].map((thread) => ({ ...thread, updatedAt: threads[0].updatedAt })))
+  const row = (title: string) => screen.getByRole('button', { name: new RegExp(`octo/repo.*${title} PR`) })
+  await screen.findByText('1 selected')
+  await user.click(row('Second'))
+  await user.keyboard('{Shift>}')
+  await user.click(row('Fourth'))
+  await user.keyboard('{/Shift}')
+  expect(screen.getByText('3 selected')).toBeInTheDocument()
+  for (const title of ['Second', 'Third', 'Fourth']) expect(row(title)).toHaveAttribute('aria-pressed', 'true')
+  expect(row('First')).toHaveAttribute('aria-pressed', 'false')
+  expect(row('Fourth')).toHaveFocus()
+  await user.keyboard('{Shift>}')
+  await user.click(row('First'))
+  await user.keyboard('{/Shift}')
+  expect(screen.getByText('2 selected')).toBeInTheDocument()
+  for (const title of ['First', 'Second']) expect(row(title)).toHaveClass('selected')
+  for (const title of ['Third', 'Fourth']) expect(row(title)).not.toHaveClass('selected')
+  await user.click(row('First'))
+  expect(screen.getByText('1 selected')).toBeInTheDocument()
+  expect(row('Second')).not.toHaveClass('selected')
+  expect(screen.getByRole('group', { name: 'Inbox actions' }).closest('.preview-pane')).toBeNull()
+})
+
+it('resets range selection across category changes and keyboard navigation', async () => {
+  const user = userEvent.setup()
+  renderInbox()
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  expect(screen.getByText('2 selected')).toBeInTheDocument()
+  await user.keyboard('k')
+  expect(screen.getByText('1 selected')).toBeInTheDocument()
+  await user.keyboard('{Shift>}')
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Watching' }))
+  await user.click(screen.getByRole('button', { name: 'For me' }))
+  expect(screen.getByText('1 selected')).toBeInTheDocument()
+})
+
+it('marks the selected range read and retries only failed threads after a partial failure', async () => {
+  const user = userEvent.setup()
+  vi.mocked(markThreadRead).mockImplementation(async (_token, id) => { if (id === '2') throw new Error('Network unavailable') })
+  renderInbox()
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Second PR: Network unavailable')
+  expect(screen.queryByRole('button', { name: /octo\/repo.*First PR/ })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /octo\/repo.*Second PR/ })).toBeInTheDocument()
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1'], ['token', '2']])
+  vi.mocked(markThreadRead).mockResolvedValue(undefined)
+  await user.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1'], ['token', '2'], ['token', '2']])
+})
+
+it('previews the next surviving thread after marking a range read', async () => {
+  const user = userEvent.setup()
+  const inboxThreads = ['First', 'Second', 'Third', 'Fourth'].map((name, index) => ({
+    ...threads[0], id: String(index + 1), subjectTitle: `${name} PR`,
+  }))
+  renderInbox('token', pr, inboxThreads)
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: /octo\/repo.*Third PR/ })).toHaveClass('selected'))
+  expect(screen.getByRole('button', { name: /octo\/repo.*Fourth PR/ })).not.toHaveClass('selected')
+})
+
+it('marks every selected thread read through the keyboard shortcut', async () => {
+  const user = userEvent.setup()
+  renderInbox()
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}m')
+  expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1'], ['token', '2']])
+})
+
+it.each([false, true])('snoozes every selected PR and retains successful snoozes on partial failure (%s)', async (partialFailure) => {
+  const user = userEvent.setup()
+  if (partialFailure) vi.mocked(markThreadRead).mockImplementation(async (_token, id) => { if (id === '2') throw new Error('Network unavailable') })
+  renderInbox()
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read and Snooze' }))
+  await screen.findByText(`Snoozed (${partialFailure ? 1 : 2})`)
+  expect(savedSnoozes.has('viewer:1')).toBe(true)
+  expect(savedSnoozes.has('viewer:2')).toBe(!partialFailure)
+  expect(screen.queryByRole('button', { name: /octo\/repo.*First PR/ })).not.toBeInTheDocument()
+  if (partialFailure) {
+    expect(await screen.findByRole('alert')).toHaveTextContent('Second PR: Network unavailable')
+    expect(screen.getByRole('button', { name: /octo\/repo.*Second PR/ })).toBeInTheDocument()
+  } else expect(await screen.findByText('No inbox threads in this tab.')).toBeInTheDocument()
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1'], ['token', '2']])
+})
+
+it('preserves a row chosen while a bulk snooze is in flight', async () => {
+  const user = userEvent.setup()
+  let finishRead!: () => void
+  vi.mocked(markThreadRead).mockImplementationOnce(() => new Promise<void>((resolve) => { finishRead = resolve }))
+  const inboxThreads = ['First', 'Second', 'Third', 'Fourth'].map((name, index) => ({
+    ...threads[0], id: String(index + 1), subjectTitle: `${name} PR`,
+  }))
+  vi.mocked(fetchNotifications).mockResolvedValue({ threads: inboxThreads, pagesLoaded: 1, nextPage: null })
+  renderInbox('token', pr, inboxThreads)
+  await user.keyboard('{Shift>}')
+  await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read and Snooze' }))
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*Fourth PR/ }))
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '1']])
+  await act(async () => { finishRead() })
+  await screen.findByText('Snoozed (2)')
+  expect(screen.getByRole('button', { name: /octo\/repo.*Fourth PR/ })).toHaveClass('selected')
+  expect(screen.getByText('1 selected')).toBeInTheDocument()
+})
+
+it('marks only unread threads in an All active range and retains the selected rows', async () => {
+  const user = userEvent.setup()
+  renderInbox()
+  await screen.findByText('2 loaded')
+  queryClient.setQueryData<InboxSnapshot>(['notifications', 'token', 'all'], {
+    show: 'all', threads: [{ ...threads[0], unread: false }, threads[1]],
+    savedAt: new Date().toISOString(), source: 'network', pagesLoaded: 1, nextPage: null,
+  })
+  await user.selectOptions(screen.getByRole('combobox'), 'all')
+  await user.keyboard('{Shift>}')
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  await user.click(screen.getByRole('button', { name: 'Mark read' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Marking…' })).not.toBeInTheDocument())
+  expect(vi.mocked(markThreadRead).mock.calls).toEqual([['token', '2']])
+  expect(screen.getByText('2 selected')).toBeInTheDocument()
+  for (const title of ['First', 'Second']) {
+    const row = screen.getByRole('button', { name: new RegExp(`octo/repo.*${title} PR`) })
+    expect(row).toHaveClass('selected')
+    expect(within(row).queryByLabelText('Unread')).not.toBeInTheDocument()
+  }
+})
+
+it('disables bulk snooze when the range includes a non-PR notification', async () => {
+  const user = userEvent.setup()
+  renderInbox('token', { ...pr, reviewRequests: { nodes: [], pageInfo: { hasNextPage: false } } }, [threads[0], { ...threads[1], subjectType: 'Issue' }])
+  await user.click(await screen.findByRole('button', { name: 'Watching' }))
+  await user.keyboard('{Shift>}')
+  await user.click(screen.getByRole('button', { name: /octo\/repo.*Second PR/ }))
+  await user.keyboard('{/Shift}')
+  expect(screen.getByText('2 selected')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Mark read and Snooze' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Mark read' })).toBeEnabled()
+})
+
+it('opens every selected GitHub URL from the toolbar and keyboard shortcut', async () => {
+  const user = userEvent.setup()
+  const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+  try {
+    renderInbox('token', pr, threads.map((thread) => ({ ...thread, webUrl: `https://github.com/octo/repo/pull/${thread.id}` })))
+    await user.keyboard('{Shift>}')
+    await user.click(await screen.findByRole('button', { name: /octo\/repo.*Second PR/ }))
+    await user.keyboard('{/Shift}')
+    await user.click(screen.getByRole('button', { name: 'Open in GitHub' }))
+    expect(open.mock.calls).toEqual(threads.map((thread) => [`https://github.com/octo/repo/pull/${thread.id}`, '_blank', 'noopener,noreferrer']))
+    open.mockClear()
+    await user.keyboard('o')
+    expect(open.mock.calls).toEqual(threads.map((thread) => [`https://github.com/octo/repo/pull/${thread.id}`, '_blank', 'noopener,noreferrer']))
+  } finally { open.mockRestore() }
+})
+
+it('updates the Reviews navigation count periodically while Inbox stays open', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+  try {
+    localStorage.setItem('preferences', JSON.stringify({ autoRefreshSeconds: 30 }))
+    const requests = Array.from({ length: 5 }, (_, index) => ({ ...pr, id: `pr${index + 1}`, updatedAt: pr.createdAt, headRefOid: null, reviewRequests: pr.reviewRequests ?? null }))
+    vi.mocked(fetchReviewRequests).mockResolvedValueOnce({ pullRequests: requests.slice(0, 2), totalCount: 2, nextCursor: null })
+    renderInbox()
+    expect(await screen.findByRole('link', { name: 'Reviews (2)' })).toBeInTheDocument()
+    vi.mocked(fetchReviewRequests).mockResolvedValue({ pullRequests: requests, totalCount: 5, nextCursor: null })
+    await act(async () => { vi.advanceTimersByTime(30_000) })
+    expect(await screen.findByRole('link', { name: 'Reviews (5)' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Inbox' })).toBeInTheDocument()
+  } finally { vi.useRealTimers() }
 })
 
 it('can sign in without changing hook order', async () => {

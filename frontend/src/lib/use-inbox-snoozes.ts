@@ -4,10 +4,12 @@ import { fetchInboxSnoozeActivity, markThreadRead } from './github'
 import { deleteInboxSnooze, loadInboxSnoozes, saveInboxSnooze, wakeInboxSnooze } from './storage'
 import type { InboxSnooze, NotificationThread, PullRequestData, Viewer } from './types'
 
-export function useInboxSnoozes(token: string, viewer: Viewer | undefined, refreshSeconds: number, onSnoozed: (threadId: string) => void) {
+export function useInboxSnoozes(token: string, viewer: Viewer | undefined, refreshSeconds: number, onSnoozed: (threadIds: string[]) => void) {
   const queryClient = useQueryClient()
   const currentAccount = useRef({ token, viewerId: viewer?.id })
   currentAccount.current = { token, viewerId: viewer?.id }
+  const onSnoozedRef = useRef(onSnoozed)
+  onSnoozedRef.current = onSnoozed
   const wakeAttempts = useRef(new Map<string, number>())
   const interval = Math.max(refreshSeconds, 120) * 1000
   const snoozesQuery = useQuery({
@@ -27,25 +29,36 @@ export function useInboxSnoozes(token: string, viewer: Viewer | undefined, refre
     restored: (snoozesQuery.data ?? []).filter((record): record is InboxSnooze & { restoredAt: string } => Boolean(record.restoredAt)),
   }), [snoozesQuery.data])
   const snoozeMutation = useMutation({
-    mutationFn: async ({ token: accountToken, viewerId, thread, pr }: { token: string; viewerId: string; thread: NotificationThread; pr: PullRequestData }) => {
-      const snooze: InboxSnooze = {
-        thread,
-        pullRequest: { id: pr.id, number: pr.number, title: pr.title, url: pr.url, repository: pr.repository },
-        snoozedAt: new Date().toISOString(),
+    scope: { id: 'mark-read' },
+    mutationFn: async ({ token: accountToken, viewerId, records }: { token: string; viewerId: string; records: { thread: NotificationThread; pr: PullRequestData }[] }) => {
+      const completedIds: string[] = []
+      const failures: string[] = []
+      for (const { thread, pr } of records) {
+        try {
+          const snooze: InboxSnooze = {
+            thread,
+            pullRequest: { id: pr.id, number: pr.number, title: pr.title, url: pr.url, repository: pr.repository },
+            snoozedAt: new Date().toISOString(),
+          }
+          await markThreadRead(accountToken, thread.id)
+          try {
+            await saveInboxSnooze(viewerId, snooze)
+          } catch (error) {
+            throw new Error(`Marked read on GitHub, but could not save snooze. ${error instanceof Error ? error.message : String(error)}`)
+          }
+          completedIds.push(thread.id)
+        } catch (error) {
+          failures.push(`${thread.subjectTitle}: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
-      await markThreadRead(accountToken, thread.id)
-      try {
-        await saveInboxSnooze(viewerId, snooze)
-      } catch (error) {
-        throw new Error(`Marked read on GitHub, but could not save snooze. ${error instanceof Error ? error.message : String(error)}`)
-      }
+      if (currentAccount.current.token === accountToken && currentAccount.current.viewerId === viewerId) onSnoozedRef.current(completedIds)
+      if (failures.length) throw new Error(failures.join('; '))
     },
-    onSuccess: async (_data, { token: accountToken, viewerId, thread }) => {
-      if (currentAccount.current.token === accountToken && currentAccount.current.viewerId === viewerId) onSnoozed(thread.id)
-      await queryClient.invalidateQueries({ queryKey: ['inbox-snoozes', viewerId] })
-    },
-    onSettled: (_data, _error, { token: accountToken }) => {
-      void queryClient.invalidateQueries({ queryKey: ['notifications', accountToken] })
+    onSettled: async (_data, _error, { token: accountToken, viewerId }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['inbox-snoozes', viewerId] }),
+        queryClient.invalidateQueries({ queryKey: ['notifications', accountToken] }),
+      ])
     },
   })
   const restoreMutation = useMutation({
@@ -107,7 +120,7 @@ export function useInboxSnoozes(token: string, viewer: Viewer | undefined, refre
     canSnooze: Boolean(viewer && snoozesQuery.isSuccess && !snoozeMutation.isPending),
     isSnoozing: snoozeMutation.isPending,
     isRestoring: restoreMutation.isPending,
-    snooze: (thread: NotificationThread, pr: PullRequestData) => { if (viewer) snoozeMutation.mutate({ token, viewerId: viewer.id, thread, pr }) },
+    snooze: (records: { thread: NotificationThread; pr: PullRequestData }[]) => { if (viewer && records.length) snoozeMutation.mutate({ token, viewerId: viewer.id, records }) },
     restore: (snooze: InboxSnooze) => { if (viewer) restoreMutation.mutate({ token, viewerId: viewer.id, records: [snooze], action: 'restore' }) },
     clearAll: () => { if (viewer && snoozes.length) restoreMutation.mutate({ token, viewerId: viewer.id, records: snoozes, action: 'clear' }) },
     refresh: () => {

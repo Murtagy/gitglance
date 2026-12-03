@@ -15,7 +15,25 @@ import type { InboxShow, InboxSnapshot, InboxSnooze, InboxTab, NotificationThrea
 const PREVIEW_CACHE_TTL_MS = 60_000
 const TAB_LABELS: Record<InboxTab, string> = { 'for-me': 'For me', watching: 'Watching', drafts: 'Drafts', snoozed: 'Snoozed' }
 
-type MarkReadRequest = { thread: NotificationThread; token: string; show: InboxShow; viewerId?: string; restored?: InboxSnooze }
+type MarkReadRequest = { threads: NotificationThread[]; token: string; show: InboxShow; viewerId?: string; restored: InboxSnooze[] }
+
+class MarkReadError extends Error {
+  constructor(readonly failedThreads: NotificationThread[], message: string) {
+    super(message)
+  }
+}
+
+function markSnapshotRead(snapshot: InboxSnapshot, threads: NotificationThread[]): InboxSnapshot {
+  const ids = new Set(threads.map((thread) => thread.id))
+  const now = new Date().toISOString()
+  return {
+    ...snapshot,
+    threads: snapshot.show === 'unread'
+      ? snapshot.threads.filter((thread) => !ids.has(thread.id))
+      : snapshot.threads.map((thread) => ids.has(thread.id) ? { ...thread, unread: false, lastReadAt: now } : thread),
+    savedAt: now,
+  }
+}
 
 async function fetchInboxSnapshot(token: string, show: InboxShow, pages: number): Promise<InboxSnapshot> {
   const page = await fetchNotifications(token, show, pages)
@@ -117,6 +135,9 @@ export function InboxPage() {
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const [stalenessNow, setStalenessNow] = useState(() => Date.now())
   const [reviewDrafts, setReviewDrafts] = useState<Readonly<Record<string, ReviewDraft>>>({})
+  const [rangeSelection, setRangeSelection] = useState<{ token: string; tab: InboxTab; show: InboxShow; anchor: string; end: string; ids: string[] }>()
+
+  useEffect(() => { setRangeSelection(undefined) }, [token, tab, show])
 
   useEffect(() => { setReviewDrafts({}) }, [token])
 
@@ -148,10 +169,11 @@ export function InboxPage() {
     },
   })
 
-  const snoozes = useInboxSnoozes(token, viewerQuery.data, preferences.autoRefreshSeconds, (threadId) => {
-    if (selectedThread?.id !== threadId) return
-    const index = threads.findIndex((thread) => thread.id === threadId)
-    const next = threads[index + 1] ?? threads[index - 1]
+  const snoozes = useInboxSnoozes(token, viewerQuery.data, preferences.autoRefreshSeconds, (threadIds) => {
+    if (!selectedThread || !threadIds.includes(selectedThread.id)) return
+    const index = threads.findIndex((thread) => thread.id === selectedThread.id)
+    const next = threads.slice(index + 1).find((thread) => !threadIds.includes(thread.id))
+      ?? threads.slice(0, index).reverse().find((thread) => !threadIds.includes(thread.id))
     navigate({ search: (prev) => 'tab' in prev && prev.tab === tab ? { ...prev, selected: next?.id ?? '' } : prev, replace: true, resetScroll: false })
   })
   const isInitializingSnoozes = Boolean(token && ((!viewerQuery.isSuccess && !viewerQuery.isError) || snoozes.isLoading))
@@ -190,6 +212,31 @@ export function InboxPage() {
   const selectedThreadId = selectedThread?.id ?? ''
   const previewQuery = selectedThread ? previewByThreadId.get(selectedThread.id) : undefined
   const selectedSnooze = isSnoozedTab ? snoozes.snoozes.find((record) => record.thread.id === selectedThread?.id) : undefined
+  const pendingReadIds = useMutationState({
+    filters: { mutationKey: ['mark-read', token], status: 'pending' },
+    select: (mutation) => (mutation.state.variables as MarkReadRequest).threads.map((thread) => thread.id),
+  }).flat()
+  const activeRange = rangeSelection?.token === token && rangeSelection.tab === tab && rangeSelection.show === show && rangeSelection.end === selectedThreadId ? rangeSelection : undefined
+  const selectedIds = new Set(activeRange?.ids ?? (selectedThread ? [selectedThread.id] : []))
+  const selectedThreads = threads.filter((thread) => selectedIds.has(thread.id))
+  const unreadSelection = isSnoozedTab ? [] : selectedThreads.filter((thread) => thread.unread && !pendingReadIds.includes(thread.id))
+  const selectionMarkingRead = selectedThreads.some((thread) => pendingReadIds.includes(thread.id))
+  const snoozeSelection = selectedThreads.flatMap((thread) => {
+    const pr = previewByThreadId.get(thread.id)?.data?.pullRequest
+    return pr ? [{ thread, pr }] : []
+  })
+  const selectedUrls = selectedThreads.map((thread) => previewByThreadId.get(thread.id)?.data?.thread.webUrl ?? thread.webUrl).filter((url): url is string => Boolean(url))
+  const openSelection = () => selectedUrls.forEach((url) => window.open(url, '_blank', 'noopener,noreferrer'))
+  const selectThread = (id: string, extend = false) => {
+    const anchor = activeRange?.anchor ?? selectedThreadId
+    const anchorIndex = threads.findIndex((thread) => thread.id === anchor)
+    const endIndex = threads.findIndex((thread) => thread.id === id)
+    setRangeSelection(extend && anchorIndex >= 0 ? {
+      token, tab, show, anchor, end: id,
+      ids: threads.slice(Math.min(anchorIndex, endIndex), Math.max(anchorIndex, endIndex) + 1).map((thread) => thread.id),
+    } : undefined)
+    startTransition(() => { navigate({ search: (prev) => ({ ...prev, selected: id }), resetScroll: false }) })
+  }
 
   useEffect(() => {
     const visibleIds = new Set(threads.map((thread) => thread.id))
@@ -235,60 +282,63 @@ export function InboxPage() {
     refreshMutation.mutate()
   }
 
-  const pendingReadIds = useMutationState({
-    filters: { mutationKey: ['mark-read', token], status: 'pending' },
-    select: (mutation) => (mutation.state.variables as MarkReadRequest).thread.id,
-  })
   const [readErrors, setReadErrors] = useState<{ request: MarkReadRequest; message: string }[]>([])
   const markReadMutation = useMutation({
     mutationKey: ['mark-read', token],
     scope: { id: 'mark-read' },
-    mutationFn: async ({ thread, token: accountToken, viewerId, restored }: MarkReadRequest) => {
-      await markThreadRead(accountToken, thread.id)
-      if (viewerId && restored) {
-        await deleteInboxSnooze(viewerId, restored)
-        await queryClient.invalidateQueries({ queryKey: ['inbox-snoozes', viewerId] })
+    mutationFn: async ({ threads: requestedThreads, token: accountToken, viewerId, restored }: MarkReadRequest) => {
+      const failures: { thread: NotificationThread; error: unknown }[] = []
+      for (const thread of requestedThreads) {
+        try {
+          await markThreadRead(accountToken, thread.id)
+          const record = restored.find((item) => item.thread.id === thread.id)
+          if (viewerId && record) await deleteInboxSnooze(viewerId, record)
+        } catch (error) {
+          failures.push({ thread, error })
+        }
       }
+      if (viewerId && restored.length) await queryClient.invalidateQueries({ queryKey: ['inbox-snoozes', viewerId] })
       await clearPreviewCaches()
-      return thread
+      if (failures.length) throw new MarkReadError(failures.map(({ thread }) => thread), failures.map(({ thread, error }) => `${thread.subjectTitle}: ${error instanceof Error ? error.message : String(error)}`).join('; '))
     },
-    onMutate: async ({ thread, token: accountToken, show: accountShow }) => {
-      setReadErrors((errors) => errors.filter(({ request }) => request.token !== accountToken || request.thread.id !== thread.id))
+    onMutate: async ({ threads: requestedThreads, token: accountToken, show: accountShow }) => {
+      const ids = new Set(requestedThreads.map((thread) => thread.id))
+      setReadErrors((errors) => errors.flatMap(({ request, message }) => {
+        const remaining = request.token === accountToken ? request.threads.filter((thread) => !ids.has(thread.id)) : request.threads
+        return remaining.length ? [{ request: { ...request, threads: remaining }, message }] : []
+      }))
       await queryClient.cancelQueries({ queryKey: ['notifications', accountToken] })
       const previous = queryClient.getQueryData<InboxSnapshot>(['notifications', accountToken, accountShow])
 
       if (previous) {
-        const currentIndex = threads.findIndex((item) => item.id === thread.id)
-        const visibleAfterRead = accountShow === 'unread' ? threads.filter((item) => item.id !== thread.id) : threads
-        const nextThreads = accountShow === 'unread'
-          ? previous.threads.filter((item) => item.id !== thread.id)
-          : previous.threads.map((item) => item.id === thread.id ? { ...item, unread: false, lastReadAt: new Date().toISOString() } : item)
-        const next = { ...previous, threads: nextThreads, savedAt: new Date().toISOString() }
+        const currentIndex = threads.findIndex((item) => item.id === selectedThreadId)
+        const visibleAfterRead = accountShow === 'unread' ? threads.filter((item) => !ids.has(item.id)) : threads
+        const next = markSnapshotRead(previous, requestedThreads)
         queryClient.setQueryData(['notifications', accountToken, accountShow], next)
         void saveInboxSnapshot(next)
 
-        if (selected === thread.id) {
-          const fallback = visibleAfterRead[Math.min(currentIndex, Math.max(0, visibleAfterRead.length - 1))]
+        if (accountShow === 'unread' && ids.has(selectedThreadId)) {
+          const fallback = threads.slice(currentIndex + 1).find((item) => !ids.has(item.id)) ?? visibleAfterRead.at(-1)
           navigate({ search: (prev) => 'tab' in prev && prev.tab === tab ? { ...prev, selected: fallback?.id ?? '' } : prev, replace: true, resetScroll: false })
         }
       }
 
-      return { previousThread: previous?.threads.find((item) => item.id === thread.id) }
+      return { previousThreads: previous?.threads.filter((item) => ids.has(item.id)) ?? [] }
     },
     onError: async (error, request, context) => {
-      const { token: accountToken, show: accountShow, thread } = request
-      setReadErrors((errors) => [...errors, { request, message: error.message }])
-      if (context?.previousThread) {
-        const previousThread = context.previousThread
-        const current = queryClient.getQueryData<InboxSnapshot>(['notifications', accountToken, accountShow])
-        if (current) {
-          const next = { ...current, threads: sortNotificationThreadsOldestFirst([...current.threads.filter((item) => item.id !== thread.id), previousThread]) }
-          queryClient.setQueryData(['notifications', accountToken, accountShow], next)
-          await saveInboxSnapshot(next)
-        }
+      const { threads: requestedThreads, token: accountToken, show: accountShow } = request
+      const failedThreads = error instanceof MarkReadError ? error.failedThreads : requestedThreads
+      const failedIds = new Set(failedThreads.map((thread) => thread.id))
+      setReadErrors((errors) => [...errors, { request: { ...request, threads: failedThreads }, message: error.message }])
+      const previousThreads = context?.previousThreads.filter((thread) => failedIds.has(thread.id)) ?? []
+      const current = queryClient.getQueryData<InboxSnapshot>(['notifications', accountToken, accountShow])
+      if (previousThreads.length && current) {
+        const restored = { ...current, threads: sortNotificationThreadsOldestFirst([...current.threads.filter((thread) => !failedIds.has(thread.id)), ...previousThreads]) }
+        queryClient.setQueryData(['notifications', accountToken, accountShow], restored)
+        await saveInboxSnapshot(restored)
       }
     },
-    onSuccess: async (_data, { token: accountToken }) => {
+    onSettled: async (_data, _error, { token: accountToken }) => {
       window.setTimeout(() => {
         if (!queryClient.isMutating({ mutationKey: ['mark-read', accountToken] })) {
           void queryClient.invalidateQueries({ queryKey: ['notifications', accountToken] })
@@ -296,7 +346,10 @@ export function InboxPage() {
       }, 5000)
     },
   })
-  const markRead = (thread: NotificationThread) => markReadMutation.mutate({ thread, token, show, viewerId: viewerQuery.data?.id, restored: snoozes.restored.find((record) => record.thread.id === thread.id) })
+  const markRead = (requestedThreads: NotificationThread[]) => {
+    if (!requestedThreads.length) return
+    markReadMutation.mutate({ threads: requestedThreads, token, show, viewerId: viewerQuery.data?.id, restored: snoozes.restored.filter((record) => requestedThreads.some((thread) => thread.id === record.thread.id)) })
+  }
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -350,7 +403,7 @@ export function InboxPage() {
       const move = (delta: number) => {
         const nextIndex = Math.max(0, Math.min(threads.length - 1, (currentIndex === -1 ? 0 : currentIndex) + delta))
         const next = threads[nextIndex]
-        navigate({ search: (prev) => ({ ...prev, selected: next.id }), resetScroll: false })
+        selectThread(next.id)
       }
 
       if ((event.key === 'j' || event.key === 'ArrowDown') && threads.length) {
@@ -361,12 +414,11 @@ export function InboxPage() {
         move(-1)
       } else if ((event.key === 'o' || event.key === 'O') && threads.length) {
         event.preventDefault()
-        const url = previewQuery?.data?.thread.webUrl ?? selectedThread?.webUrl
-        if (url) window.open(url, '_blank', 'noopener,noreferrer')
+        openSelection()
       } else if ((event.key === 'm' || event.key === 'M') && threads.length) {
         event.preventDefault()
-        if (selectedThread?.unread && !pendingReadIds.includes(selectedThread.id) && !snoozes.isSnoozing && !notificationsQuery.isFetching) {
-          markRead(selectedThread)
+        if (unreadSelection.length && !snoozes.isSnoozing && !notificationsQuery.isFetching) {
+          markRead(unreadSelection)
         }
       } else if (event.key === 'r' || event.key === 'R' || event.code === 'KeyR') {
         event.preventDefault()
@@ -376,7 +428,7 @@ export function InboxPage() {
 
     document.addEventListener('keydown', onKeyDown, true)
     return () => document.removeEventListener('keydown', onKeyDown, true)
-  }, [markReadMutation, pendingReadIds, navigate, notificationsQuery.isFetching, previewQuery?.data, refreshMutation, selectedThread, snoozes.isSnoozing, threads])
+  }, [threads, selectedThread, selectThread, openSelection, unreadSelection, markRead, snoozes.isSnoozing, notificationsQuery.isFetching, runRefresh])
 
   const staleness = formatStaleness(notificationsQuery.data?.savedAt, preferences.autoRefreshSeconds)
 
@@ -430,11 +482,19 @@ export function InboxPage() {
       {isSnoozedTab ? <div className="notice">Snoozes end on a new comment, submitted review, or review request. Clear all ends snoozes without changing GitHub read status.</div> : null}
 
       {!isSnoozedTab && readErrors.filter(({ request }) => request.token === token).map(({ request, message }) => (
-        <div key={request.thread.id} className="error controls" role="alert">
-          <span>Could not mark “{request.thread.subjectTitle}” as read. {message}</span>
-          <button type="button" className="btn secondary" disabled={notificationsQuery.isFetching} onClick={() => markReadMutation.mutate(request)}>Retry</button>
+        <div key={request.threads.map((thread) => thread.id).join(',')} className="error controls" role="alert">
+          <span>Could not mark selected threads as read. {message}</span>
+          <button type="button" className="btn secondary" disabled={notificationsQuery.isFetching || snoozes.isSnoozing} onClick={() => markReadMutation.mutate(request)}>Retry</button>
         </div>
       ))}
+
+      {selectedThreads.length ? <div className="card controls" role="group" aria-label="Inbox actions" style={{ padding: 16 }}>
+        <span className="small">{selectedThreads.length} selected</span>
+        <span className="muted small">Shift-click to select a range.</span>
+        {unreadSelection.length || selectionMarkingRead ? <button type="button" className="btn warn" onClick={() => markRead(unreadSelection)} disabled={!unreadSelection.length || snoozes.isSnoozing || notificationsQuery.isFetching}>{selectionMarkingRead && !unreadSelection.length ? 'Marking…' : 'Mark read'}</button> : null}
+        {!isSnoozedTab && snoozeSelection.length ? <button type="button" className="btn secondary" onClick={() => snoozes.snooze(snoozeSelection)} disabled={!snoozes.canSnooze || snoozeSelection.length !== selectedThreads.length || pendingReadIds.length > 0 || notificationsQuery.isFetching}>{snoozes.isSnoozing ? 'Snoozing…' : 'Mark read and Snooze'}</button> : null}
+        {selectedUrls.length === 1 ? <a className="btn" href={selectedUrls[0]} target="_blank" rel="noreferrer">Open in GitHub</a> : selectedUrls.length > 1 ? <button type="button" className="btn" onClick={openSelection} title="Open selected threads in new tabs. Your browser may require pop-up permission.">Open in GitHub</button> : null}
+      </div> : null}
 
       <div className="grid-main">
         <div className="inbox-list">
@@ -454,13 +514,10 @@ export function InboxPage() {
                 <button
                   type="button"
                   ref={(value) => { rowRefs.current[thread.id] = value }}
-                  className={`card inbox-item reason-${reasonTone} ${isClosed ? 'pr-closed' : isDraft ? 'pr-draft' : ''} ${selectedThread?.id === thread.id ? 'selected' : ''}`}
-                  onClick={() => {
-                    if (selectedThread?.id === thread.id) return
-                    startTransition(() => {
-                      navigate({ search: (prev) => ({ ...prev, selected: thread.id }), resetScroll: false })
-                    })
-                  }}
+                  className={`card inbox-item reason-${reasonTone} ${isClosed ? 'pr-closed' : isDraft ? 'pr-draft' : ''} ${selectedIds.has(thread.id) ? 'selected' : ''}`}
+                  aria-pressed={selectedIds.has(thread.id)}
+                  onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+                  onClick={(event) => selectThread(thread.id, event.shiftKey)}
                 >
                   <div className="stack" style={{ gap: 6, textAlign: 'left' }}>
                     <div className="split">
@@ -477,18 +534,6 @@ export function InboxPage() {
                     <time className="muted small" dateTime={thread.updatedAt} title={formatDateTime(thread.updatedAt)}>Updated {formatRelativeTime(thread.updatedAt, stalenessNow)}</time>
                   </div>
                 </button>
-                {thread.unread ? (
-                  <button
-                    type="button"
-                    className="btn mark-read-btn"
-                    onClick={() => markRead(thread)}
-                    disabled={pendingReadIds.includes(thread.id) || snoozes.isSnoozing || notificationsQuery.isFetching}
-                    aria-label={`Mark ${thread.subjectTitle} as read`}
-                    title="Mark read"
-                  >
-                    ✓
-                  </button>
-                ) : null}
               </div>
             )
           })}
@@ -511,14 +556,8 @@ export function InboxPage() {
               viewerLogin={viewerQuery.data?.login}
               isLoading={Boolean(previewQuery?.isLoading)}
               error={previewQuery?.error instanceof Error ? previewQuery.error.message : ''}
-              onMarkRead={() => markRead(selectedThread)}
-              markingRead={pendingReadIds.includes(selectedThread.id)}
-              onSnooze={isSnoozedTab ? undefined : () => { if (previewQuery?.data?.pullRequest) snoozes.snooze(selectedThread, previewQuery.data.pullRequest) }}
               onRestore={selectedSnooze ? () => snoozes.restore(selectedSnooze) : undefined}
               restoring={snoozes.isRestoring}
-              canSnooze={snoozes.canSnooze && pendingReadIds.length === 0}
-              snoozing={snoozes.isSnoozing}
-              syncing={notificationsQuery.isFetching}
             />
           ) : null}
         </div>
@@ -533,14 +572,8 @@ function PreviewSection({
   viewerLogin,
   isLoading,
   error,
-  onMarkRead,
-  markingRead,
-  onSnooze,
   onRestore,
   restoring,
-  canSnooze,
-  snoozing,
-  syncing,
   reviewDraft,
   onReviewDraftChange,
 }: {
@@ -549,14 +582,8 @@ function PreviewSection({
   viewerLogin?: string
   isLoading: boolean
   error: string
-  onMarkRead: () => void
-  markingRead: boolean
-  onSnooze?: () => void
   onRestore?: () => void
   restoring: boolean
-  canSnooze: boolean
-  snoozing: boolean
-  syncing: boolean
   reviewDraft: ReviewDraft
   onReviewDraftChange: (draft: ReviewDraft) => void
 }) {
@@ -565,12 +592,9 @@ function PreviewSection({
   return (
     <div className="stack" style={{ gap: 16 }}>
       <div className="stack" style={{ gap: 12 }}>
-        <div className="controls" role="group" aria-label="Inbox actions" style={{ justifyContent: 'flex-end' }}>
-          {thread.unread ? <button className="btn warn" onClick={onMarkRead} disabled={markingRead || snoozing || syncing}>{markingRead ? 'Marking…' : 'Mark read'}</button> : null}
-          {pr && onSnooze ? <button type="button" className="btn secondary" style={{ minWidth: 200 }} onClick={onSnooze} disabled={!canSnooze || syncing}>{snoozing ? 'Snoozing…' : 'Mark read and Snooze'}</button> : null}
-          {onRestore ? <button type="button" className="btn secondary" onClick={onRestore} disabled={restoring} aria-label={`Restore ${thread.subjectTitle}`}>Restore</button> : null}
-          {((preview?.thread.webUrl ?? thread.webUrl) || undefined) ? <a className="btn" href={(preview?.thread.webUrl ?? thread.webUrl) || undefined} target="_blank" rel="noreferrer">Open in GitHub</a> : null}
-        </div>
+        {onRestore ? <div className="controls" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn secondary" onClick={onRestore} disabled={restoring} aria-label={`Restore ${thread.subjectTitle}`}>Restore</button>
+        </div> : null}
         <div className="stack" style={{ gap: 4 }}>
           <div className="split small muted">
             <span style={{ fontWeight: 700, color: '#111827' }}>{thread.repoFullName}{pr ? ` #${pr.number}` : ''}</span>

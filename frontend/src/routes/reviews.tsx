@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { reviewsRoute } from '../router'
 import { GitHubTokenControls } from '../components/github-token-controls'
 import { ApprovalBadge, EMPTY_REVIEW_DRAFT, PullRequestPreview, PullRequestStateBadge } from '../components/pull-request-preview'
 import { useAppContext } from '../lib/app-context'
-import { fetchPullRequestDetails, fetchReviewRequests, fetchViewer, isViewerRequested, REVIEW_REQUESTS_SEARCH } from '../lib/github'
+import { fetchPullRequestDetails, fetchViewer, isViewerRequested, REVIEW_REQUESTS_SEARCH } from '../lib/github'
 import { formatDateTime, formatRelativeTime } from '../lib/format'
 import { useReviewSnoozes } from '../lib/use-review-snoozes'
+import { useReviewRequests } from '../lib/use-review-requests'
 import type { RequestedPullRequest, ReviewDraft } from '../lib/types'
 
 const SEARCH_URL = `https://github.com/search?type=pullrequests&q=${encodeURIComponent(REVIEW_REQUESTS_SEARCH)}`
@@ -62,15 +63,7 @@ export function ReviewsPage() {
   const snoozes = useReviewSnoozes(token, viewerQuery.data, preferences.autoRefreshSeconds)
   const isInitializing = viewerQuery.isPending || snoozes.isLoading
 
-  const requestsQuery = useInfiniteQuery({
-    queryKey: ['review-requests', token],
-    enabled: Boolean(token),
-    initialPageParam: null as string | null,
-    queryFn: ({ pageParam }) => fetchReviewRequests(token, pageParam),
-    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    refetchInterval: Math.max(preferences.autoRefreshSeconds, 30) * 1000,
-    refetchOnWindowFocus: true,
-  })
+  const requestsQuery = useReviewRequests(token)
 
   const loadedPullRequests = useMemo(() => {
     const entries = requestsQuery.data?.pages.flatMap((page) => page.pullRequests.map((pr) => [pr.id, pr] as const)) ?? []
